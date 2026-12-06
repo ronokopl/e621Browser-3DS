@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdarg.h>
 
 #define INBUF_SIZE (1 << 20)
 #define CH 0
@@ -24,13 +25,28 @@ void (*video_log)(const char *msg);
 static bool ndsp_ok;
 static bool mvd_broken; // the decoder hung once: leave it alone until the app restarts
 
-static void logf_(const char *fmt, unsigned a, unsigned b)
+const char *video_log_path;
+static u64 log_t0;
+
+// Step-by-step log of the current video (overwritten each time one opens), written line by line
+// so that whatever the last line says survives a console freeze. Read it over FTP to see where
+// playback stopped.
+static void dlog(const char *fmt, ...)
 {
-	if (!video_log) return;
-	char m[160];
-	snprintf(m, sizeof m, fmt, a, b);
-	video_log(m);
+	char m[200];
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(m, sizeof m, fmt, ap);
+	va_end(ap);
+	if (video_log) video_log(m);
+	if (!video_log_path) return;
+	FILE *f = fopen(video_log_path, "a");
+	if (!f) return;
+	fprintf(f, "%6llu ms  %s\n", (unsigned long long)(osGetTime() - log_t0), m);
+	fclose(f);
 }
+
+static void logf_(const char *fmt, unsigned a, unsigned b) { dlog(fmt, a, b); }
 
 // ---------------------------------------------------------------- stream
 VStream *vstream_new(size_t size)
@@ -69,7 +85,7 @@ struct Video {
 	// video
 	bool mvd_ok;
 	u8 *inbuf;
-	u16 *outbuf, *texbuf;
+	u16 *outbuf, *texbuf;       // MVD output (linear) / tiled staging copy for the texture
 	int aw, ah, texw, texh;
 	int dw, dh, scale;          // shown size (decoded size / scale; big videos are halved)
 	C3D_Tex tex;
@@ -78,7 +94,13 @@ struct Video {
 	bool tex_ok, have_frame;
 	MVDSTD_Config cfg;
 	u32 vnext;
-	bool need_params, first, mvd_dead;
+	bool need_params, first;
+	volatile bool mvd_dead;
+	// decoder thread: every MVD call happens there, so a hung decoder can't freeze the app
+	Thread dt;
+	volatile bool d_quit, d_restart, frame_ready, d_started;
+	volatile double target;     // play position (s) the decoder should catch up to
+	bool uploaded_once;
 	int errors, frames;
 	Result last_err;
 
@@ -216,10 +238,12 @@ static Result mvd_feed(Video *v, const u8 *nal, u32 len)
 static void feed_params(Video *v)
 {
 	for (int i = 0; i < v->m.nsps; i++) {
+		dlog("dec: SPS %d (%d bytes) -> MVD", i, v->m.sps_len[i]);
 		Result r = mvd_feed(v, v->m.sps[i], v->m.sps_len[i]);
 		logf_("mvd sps -> 0x%08x (%u)", (unsigned)r, i);
 	}
 	for (int i = 0; i < v->m.npps; i++) {
+		dlog("dec: PPS %d (%d bytes) -> MVD", i, v->m.pps_len[i]);
 		Result r = mvd_feed(v, v->m.pps[i], v->m.pps_len[i]);
 		logf_("mvd pps -> 0x%08x (%u)", (unsigned)r, i);
 	}
@@ -261,7 +285,10 @@ static bool decode_sample(Video *v, u32 idx)
 	}
 	if (!len) return false;
 	GSPGPU_FlushDataCache(v->inbuf, len);
+	bool talk = idx < 6 || (idx % 300) == 0;
+	if (talk) dlog("dec: sample %u (%u bytes) -> MVD", idx, len);
 	Result r = mvdstdProcessVideoFrame(v->inbuf, len, 0, NULL);
+	if (talk) dlog("dec: sample %u <- 0x%08lX", idx, (unsigned long)r);
 	if (v->first) { // the decoder wants the first picture twice (same as ThirdTube)
 		r = mvdstdProcessVideoFrame(v->inbuf, len, 0, NULL);
 		v->first = false;
@@ -277,7 +304,9 @@ static bool decode_sample(Video *v, u32 idx)
 		return false;
 	}
 	if (r != MVD_STATUS_FRAMEREADY) return false;
+	if (talk) dlog("dec: render sample %u", idx);
 	Result rr = render_frame(v);
+	if (talk) dlog("dec: render <- 0x%08lX", (unsigned long)rr);
 	if (rr == MVD_STATUS_OK) return true;
 	v->last_err = rr;
 	if (v->errors++ < 8) logf_("mvd render err 0x%08x (%u)", (unsigned)rr, 0);
@@ -288,45 +317,47 @@ static bool decode_sample(Video *v, u32 idx)
 	return false;
 }
 
-#define TRANSFER_FLAGS (GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(1) | GX_TRANSFER_RAW_COPY(0) | \
-	GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGB565) | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB565) | \
-	GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO))
+// MVD output (aw-pixel rows, linear) -> staging buffer in the texture's 8x8-tiled layout
+// (same layout the GIF player uses). Done on the decoder thread; the main thread only memcpys
+// the result into the texture, so no GPU transfer is needed.
+static void stage_frame(Video *v, const u16 *src_frame)
+{
+	for (int y = 0; y < v->dh; y++) {
+		const u16 *row = src_frame + (size_t)y * v->scale * v->aw;
+		u32 tile_row = (y >> 3) * (v->texw >> 3);
+		u32 ym = ((y & 1) << 1) | ((y & 2) << 2) | ((y & 4) << 3);
+		for (int x = 0; x < v->dw; x++) {
+			u32 m = (x & 1) | ((x & 2) << 1) | ((x & 4) << 2) | ym;
+			v->texbuf[((tile_row + (x >> 3)) << 6) + m] = row[x * v->scale];
+		}
+	}
+}
 
 static void upload_frame(Video *v)
 {
-	GSPGPU_FlushDataCache(v->texbuf, v->texw * v->texh * 2);
-	C3D_SyncDisplayTransfer((u32 *)v->texbuf, GX_BUFFER_DIM(v->texw, v->texh),
-	                        (u32 *)v->tex.data, GX_BUFFER_DIM(v->texw, v->texh), TRANSFER_FLAGS);
+	if (!v->uploaded_once) dlog("main: first frame to texture");
+	memcpy(v->tex.data, v->texbuf, (size_t)v->texw * v->texh * 2);
+	GSPGPU_FlushDataCache(v->tex.data, v->tex.size);
 	v->have_frame = true;
-}
-
-// MVD output (aw-pixel rows) -> texture staging buffer (texw-pixel rows)
-static void copy_frame(Video *v)
-{
-	GSPGPU_InvalidateDataCache(v->outbuf, v->aw * v->ah * 2);
-	if (v->scale == 1) {
-		for (int y = 0; y < v->dh; y++)
-			memcpy(v->texbuf + y * v->texw, v->outbuf + y * v->aw, v->dw * 2);
-	} else {
-		for (int y = 0; y < v->dh; y++) {
-			const u16 *src = v->outbuf + (size_t)y * 2 * v->aw;
-			u16 *dst = v->texbuf + y * v->texw;
-			for (int x = 0; x < v->dw; x++) dst[x] = src[x * 2];
-		}
-	}
-	upload_frame(v);
+	if (!v->uploaded_once) dlog("main: first frame shown");
+	v->uploaded_once = true;
 }
 
 static void draw_pattern(Video *v)
 {
 	// top half red, bottom half blue, green bar on the left, white square top-left
-	for (int y = 0; y < v->dh; y++)
-		for (int x = 0; x < v->dw; x++) {
-			u16 c = y < v->dh / 2 ? 0xF800 : 0x001F;
-			if (x < v->dw / 8) c = 0x07E0;
-			if (x < v->dw / 8 && y < v->dh / 8) c = 0xFFFF;
-			v->texbuf[y * v->texw + x] = c;
+	u16 *pat = malloc((size_t)v->aw * v->ah * 2);
+	if (!pat) return;
+	for (int y = 0; y < v->ah; y++)
+		for (int x = 0; x < v->aw; x++) {
+			int iy = y / v->scale, ix = x / v->scale;
+			u16 c = iy < v->dh / 2 ? 0xF800 : 0x001F;
+			if (ix < v->dw / 8) c = 0x07E0;
+			if (ix < v->dw / 8 && iy < v->dh / 8) c = 0xFFFF;
+			pat[(size_t)y * v->aw + x] = c;
 		}
+	stage_frame(v, pat);
+	free(pat);
 	upload_frame(v);
 }
 
@@ -334,6 +365,57 @@ static void fail(Video *v, const char *msg)
 {
 	snprintf(v->status, sizeof v->status, "%s", msg);
 	v->state = V_FAIL;
+	dlog("fail: %s", msg);
+}
+
+static void decoder_thread(void *arg)
+{
+	Video *v = arg;
+	dlog("dec: thread running");
+	Result r = -1;
+	// bigger videos need a bigger work buffer: take the largest that fits (as ThirdTube does)
+	for (int mb = 15; mb >= 5 && !v->d_quit; mb--) {
+		dlog("dec: mvdstdInit with %d MB (linear free %u KB)", mb, (unsigned)(linearSpaceFree() >> 10));
+		r = mvdstdInit(MVDMODE_VIDEOPROCESSING, MVD_INPUT_H264, MVD_OUTPUT_BGR565, mb * 1000000, NULL);
+		dlog("dec: mvdstdInit -> 0x%08lX", (unsigned long)r);
+		if (R_SUCCEEDED(r)) break;
+	}
+	if (R_FAILED(r)) {
+		snprintf(v->status, sizeof v->status, "Video decoder unavailable (0x%08lX)", (unsigned long)r);
+		return;
+	}
+	v->mvd_ok = true;
+	// output frames at the coded (16-aligned) size; stage_frame crops them
+	mvdstdGenerateDefaultConfig(&v->cfg, v->aw, v->ah, v->aw, v->ah, NULL, (u32 *)v->outbuf, (u32 *)v->outbuf);
+	v->need_params = true;
+	while (!v->d_quit) {
+		if (v->d_restart) { v->vnext = 0; v->need_params = true; v->d_restart = false; }
+		if (v->mvd_dead) { svcSleepThread(20 * 1000 * 1000); continue; }
+		if (v->need_params) feed_params(v);
+		bool did = false, got = false;
+		int budget = 4;
+		double t = v->target;
+		while (!v->d_quit && v->vnext < v->m.v.n && budget-- > 0 &&
+		       (double)v->m.v.dts[v->vnext] / v->m.v.timescale <= t &&
+		       avail(v->s, v->m.v.off[v->vnext], v->m.v.size[v->vnext])) {
+			if (decode_sample(v, v->vnext)) { got = true; v->frames++; }
+			v->vnext++;
+			did = true;
+		}
+		if (got && !v->frame_ready) {
+			GSPGPU_InvalidateDataCache(v->outbuf, v->aw * v->ah * 2);
+			stage_frame(v, v->outbuf);
+			__sync_synchronize();
+			v->frame_ready = true;
+			if (v->frames <= 1) dlog("dec: first picture staged");
+		}
+		svcSleepThread((did ? 1 : 5) * 1000 * 1000);
+	}
+	if (!v->mvd_dead) {
+		dlog("dec: mvdstdExit");
+		mvdstdExit();
+		dlog("dec: mvdstdExit done");
+	}
 }
 
 // Header has arrived: set up the decoder and sound.
@@ -345,6 +427,7 @@ static void setup(Video *v)
 	logf_("mp4 %ux%u", v->m.width, v->m.height);
 	logf_("mp4 vsamples=%u asamples=%u", v->m.v.n, v->m.a.n);
 	logf_("mp4 audio obj=%u rate=%u", v->m.a_object, v->m.a_rate);
+	dlog("mp4 nal_len=%d sps=%d pps=%d", v->m.nal_len, v->m.nsps, v->m.npps);
 	if (v->m.width <= 0 || v->m.height <= 0 || v->m.width > 2048 || v->m.height > 2048) {
 		snprintf(err, sizeof err, "Video too large (%dx%d)", v->m.width, v->m.height);
 		fail(v, err);
@@ -359,39 +442,35 @@ static void setup(Video *v)
 	v->texh = pow2(v->dh);
 	v->inbuf = linearMemAlign(INBUF_SIZE, 0x40);
 	v->outbuf = linearMemAlign(v->aw * v->ah * 2, 0x40);
-	v->texbuf = linearMemAlign(v->texw * v->texh * 2, 0x40);
+	v->texbuf = calloc((size_t)v->texw * v->texh, 2);
 	if (!v->inbuf || !v->outbuf || !v->texbuf || !C3D_TexInit(&v->tex, v->texw, v->texh, GPU_RGB565)) {
 		fail(v, "Out of memory for video");
 		return;
 	}
 	v->tex_ok = true;
-	memset(v->texbuf, 0, v->texw * v->texh * 2);
+	memset(v->tex.data, 0, v->tex.size);
 	C3D_TexSetFilter(&v->tex, GPU_LINEAR, GPU_LINEAR);
 	C3D_TexSetWrap(&v->tex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
 	v->sub = (Tex3DS_SubTexture){ v->dw, v->dh, 0.0f, 1.0f,
 	                              (float)v->dw / v->texw, 1.0f - (float)v->dh / v->texh };
 	v->img.tex = &v->tex;
 	v->img.subtex = &v->sub;
+	dlog("buffers ok: coded %dx%d, texture %dx%d, linear free %u KB", v->aw, v->ah, v->texw, v->texh, (unsigned)(linearSpaceFree() >> 10));
 
-	logf_("mvd init (skip=%u) %u", video_skip_mvd, 0);
-	Result r = -1;
-	if (!video_skip_mvd && !mvd_broken) {
-		// bigger videos need a bigger work buffer: take the largest that fits (as ThirdTube does)
-		for (int mb = 15; mb >= 5; mb--) {
-			r = mvdstdInit(MVDMODE_VIDEOPROCESSING, MVD_INPUT_H264, MVD_OUTPUT_BGR565, mb * 1000000, NULL);
-			if (R_SUCCEEDED(r)) break;
-		}
-	}
-	logf_("mvdstdInit -> 0x%08x (%u)", (unsigned)r, 0);
-	v->mvd_ok = R_SUCCEEDED(r);
-	if (v->mvd_ok) {
-		// output frames at the coded (16-aligned) size; copy_frame crops and restrides them
-		mvdstdGenerateDefaultConfig(&v->cfg, v->aw, v->ah, v->aw, v->ah, NULL, (u32 *)v->outbuf, (u32 *)v->outbuf);
-		v->need_params = true;
+	if (video_skip_mvd || mvd_broken) {
+		snprintf(v->status, sizeof v->status, mvd_broken ? "Video decoder crashed earlier - restart the app" : "Video decoder unavailable (0xFFFFFFFF)");
 	} else {
-		snprintf(v->status, sizeof v->status, mvd_broken ? "Video decoder crashed earlier - restart the app" : "Video decoder unavailable (0x%08lX)", (unsigned long)r);
+		s32 prio = 0x30;
+		svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+		// on the New 3DS's spare core, so even a decoder stuck in a busy loop can't starve the UI
+		v->dt = threadCreate(decoder_thread, v, 64 * 1024, prio, 2, false);
+		if (!v->dt) v->dt = threadCreate(decoder_thread, v, 64 * 1024, prio + 1, -2, false);
+		dlog("decoder thread %s", v->dt ? "started" : "FAILED");
+		if (!v->dt) snprintf(v->status, sizeof v->status, "Can't start the video decoder");
 	}
+	dlog("audio start");
 	v->audio_ok = audio_start(v);
+	dlog("audio %s", v->audio_ok ? "ok" : "off");
 	v->state = V_BUFFER;
 	logf_("header parsed at %u KB, duration %u s", (unsigned)(v->s->have >> 10), (unsigned)v->m.duration);
 }
@@ -428,6 +507,9 @@ Video *video_open(VStream *s)
 	if (!v) return NULL;
 	vstream_retain(s);
 	v->s = s;
+	log_t0 = osGetTime();
+	if (video_log_path) { FILE *f = fopen(video_log_path, "w"); if (f) fclose(f); }
+	dlog("open: %u KB stream", (unsigned)(s->cap >> 10));
 	v->state = V_HEADER;
 	v->a_hold = true;
 	return v;
@@ -471,32 +553,28 @@ void video_update(Video *v)
 	}
 	if (v->paused) return;
 	double t = clock_pos(v);
-	if (v->mvd_ok && !v->mvd_dead) {
-		if (v->need_params) feed_params(v);
-		bool got = false;
-		int budget = 4;
-		while (v->vnext < v->m.v.n && budget-- > 0 &&
-		       (double)v->m.v.dts[v->vnext] / v->m.v.timescale <= t) {
-			if (!avail(v->s, v->m.v.off[v->vnext], v->m.v.size[v->vnext])) {
-				// ran out of downloaded video: wait for more
-				hold(v);
-				v->state = V_BUFFER;
-				logf_("buffering at sample %u (have %u KB)", v->vnext, (unsigned)(v->s->have >> 10));
-				break;
-			}
-			if (decode_sample(v, v->vnext)) { got = true; v->frames++; }
-			v->vnext++;
+	v->target = t;
+	if (v->dt) {
+		if (!v->s->done && !ready_until(v, t)) {
+			// ran out of downloaded video: wait for more
+			hold(v);
+			v->state = V_BUFFER;
+			logf_("buffering at %u s (have %u KB)", (unsigned)t, (unsigned)(v->s->have >> 10));
+			return;
 		}
-		if (got) copy_frame(v);
+		if (v->frame_ready) {
+			__sync_synchronize();
+			upload_frame(v);
+			v->frame_ready = false;
+		}
 		if (!v->frames && t > 3.0 && !v->status[0] && !v->mvd_dead)
-			snprintf(v->status, sizeof v->status, "Decoder gives no picture (0x%08lX)", (unsigned long)v->last_err);
-		if (v->frames && !strncmp(v->status, "Decoder gives", 13)) v->status[0] = 0;
+			snprintf(v->status, sizeof v->status, v->mvd_ok ? "Decoder gives no picture (0x%08lX)" : "Starting the video decoder...", (unsigned long)v->last_err);
+		if (v->frames && (!strncmp(v->status, "Decoder gives", 13) || !strncmp(v->status, "Starting", 8))) v->status[0] = 0;
 	}
 	if (video_test_pattern && !v->have_frame && t > 1.0) draw_pattern(v);
 	// loop at the end
 	if (v->state == V_PLAY && t >= v->m.duration + 0.2 && (v->vnext >= v->m.v.n || !v->mvd_ok)) {
-		v->vnext = 0;
-		v->need_params = v->mvd_ok;
+		v->d_restart = true;
 		v->start = now_ms();
 		if (v->audio_ok) v->a_restart = true;
 	}
@@ -549,6 +627,7 @@ const char *video_status(const Video *v) { return v ? v->status : ""; }
 void video_close(Video *v)
 {
 	if (!v) return;
+	dlog("close");
 	if (v->at) {
 		v->a_quit = true;
 		threadJoin(v->at, U64_MAX);
@@ -558,14 +637,25 @@ void video_close(Video *v)
 	}
 	if (v->dec) AACFreeDecoder(v->dec);
 	if (v->pcm) linearFree(v->pcm);
-	// mvdstdExit waits forever on a hung decoder, so a dead one is left open instead
-	if (v->mvd_ok && !v->mvd_dead) mvdstdExit();
-	if (v->mvd_dead) mvd_broken = true;
+	v->dec = NULL; v->pcm = NULL; v->at = NULL;
+	bool stuck = false;
+	if (v->dt) {
+		v->d_quit = true;
+		if (R_FAILED(threadJoin(v->dt, 2000ULL * 1000 * 1000))) {
+			// the decoder is stuck inside a system call: leave it (and everything it might touch)
+			// alone rather than freeze waiting for it
+			dlog("decoder thread stuck - leaving it");
+			stuck = true;
+		} else threadFree(v->dt);
+	}
+	if (v->mvd_dead || stuck) mvd_broken = true;
 	if (v->tex_ok) C3D_TexDelete(&v->tex);
+	if (stuck) return;
 	if (v->inbuf) linearFree(v->inbuf);
 	if (v->outbuf) linearFree(v->outbuf);
-	if (v->texbuf) linearFree(v->texbuf);
+	free(v->texbuf);
 	mp4_free(&v->m);
 	vstream_release(v->s);
 	free(v);
+	dlog("closed");
 }

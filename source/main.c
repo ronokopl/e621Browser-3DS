@@ -1517,6 +1517,7 @@ int main(void)
 	if (!vth) vth = threadCreate(video_worker, NULL, 64 * 1024, prio + 1, -2, false);
 
 	load_settings();
+	video_log_path = SETTINGS_DIR "/video_log.txt";
 	if (access(SETTINGS_DIR "/autotest", F_OK) == 0 && !nmytags) {
 		mytag_add("solo", MT_ON); mytag_add("canine", MT_OFF); mytag_add("comic", MT_NOT); mytag_add("feline", MT_OFF);
 	}

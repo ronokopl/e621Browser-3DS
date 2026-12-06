@@ -42,3 +42,4 @@ void video_close(Video *v);               // safe with NULL
 extern bool video_test_pattern;           // self-test: draw a known pattern when no frame decodes
 extern bool video_skip_mvd;               // self-test in emulators whose MVD stub never replies
 extern void (*video_log)(const char *msg); // optional diagnostics sink
+extern const char *video_log_path;         // step log of the last video, kept on the SD card (overwritten each time)
