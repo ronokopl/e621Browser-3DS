@@ -1,0 +1,8 @@
+build/
+*.elf
+*.3dsx
+*.cia
+cia/banner.bnr
+cia/icon.smdh
+__pycache__/
+*.bak
